@@ -1,0 +1,122 @@
+import jax
+import jax.numpy as jnp
+
+import numpy as np
+import diffrax
+
+import time
+import os
+import sys
+
+current_directory = os.getcwd()
+parent_directory = os.path.dirname(current_directory)
+print(f"Parent Directory: {parent_directory}")
+
+
+sys.path.append(parent_directory)
+from EPFlax.EPFlat import model as fm
+from EPFlax.EPFlat import grad
+sys.path.remove(parent_directory)
+
+from functools import partial
+
+
+class Tangent_NN:
+    def __init__(self, original):
+        self.original = original
+
+    @partial(jax.jit, static_argnames=['self'])
+    def free_evolution(self, y0, target, params):
+        return self.thermalize_network(y0, target, 0, params)
+    
+    @partial(jax.jit, static_argnames=['self'])
+    def total_tangent_force(self, t, y, tF, beta, params):
+        # Calculate total force for single piece of data
+        return self.internal_force(y, params) + beta * tF
+    
+    def single_nudge_run(self, y0, target, beta, params):
+        t_span = [0, self.runtime]
+        
+        tF = self.external_force(y0, target, params)
+        
+        odefunc = lambda t, y0, args: self.total_tangent_force(t, y0, tF, beta, params)
+        eqs = diffrax.ODETerm(odefunc)
+        
+        # Use 4th Runge Kutta
+        solver = diffrax.Tsit5()
+        
+        #Use 5th Kvaerno for stiff case
+        #solver = diffrax.Kvaerno4()
+        
+        stepsize_controller = diffrax.PIDController(rtol = self.rtol, atol = self.atol)
+        #t = diffrax.SaveAt(ts=saveat)
+
+        # Solve the ODE
+        solution = diffrax.diffeqsolve(eqs, solver, t0=t_span[0], t1=t_span[1], dt0 = None, y0=y0,
+                                stepsize_controller=stepsize_controller, max_steps=10000000)
+        
+        L = len(solution.ts)
+        y = solution.ys[L-1,:]
+        del solution
+
+        return y
+    
+    @partial(jax.jit, static_argnames=['self'])
+    def nudge_evolution(self, y0, target, beta, params):
+        run_func = lambda y0, target: self.single_nudge_run(y0, target, beta, params)
+        y = jax.vmap(run_func, (0,0))(y0, target)
+        return y
+
+    def __getattr__(self, name):
+        # Delegate any undefined methods to the original class
+        return getattr(self.original, name)
+
+
+
+class Tangent_EP_grad(grad.EP_grad):
+    def get_params_gradient(self, y0, target, nn:Tangent_NN, network_params):
+        # Get free equilibrium
+        #run_func = jax.jit(lambda y0, target, beta: self.run_network(y0, target, nn, network_params, beta))
+        #free_equi = run_func(y0, target, 0)
+        #nudge_equi = run_func(free_equi, target, beta)
+        N_data = target.shape[0]
+        N_params = sum(jax.tree_util.tree_leaves(jax.tree_util.tree_map(jnp.size, network_params)))
+        
+        mean_fun = lambda x: jnp.mean(x, axis=0)
+        sum_func = lambda x: jnp.sum(x, axis=0)
+        mean_divide_func = lambda x: jnp.divide(x, N_data)
+        zero_func = lambda x: jnp.multiply(x, 0)
+        
+        t0 = time.time()
+        free_equi = nn.free_evolution(y0, target, network_params)
+        t1 = time.time()
+        
+        nudge_equi = nn.nudge_evolution(free_equi, target, self.beta, network_params)
+        
+        
+        dEdParams_free = nn.params_derivative(free_equi[0,:], network_params)
+        dEdParams_nudge = nn.params_derivative(nudge_equi[0,:], network_params)
+
+        for k in range(1, N_data):
+            dEdParams_free = jax.tree_util.tree_map(jnp.add, dEdParams_free, nn.params_derivative(free_equi[k,:], network_params))
+            dEdParams_nudge = jax.tree_util.tree_map(jnp.add, dEdParams_nudge, nn.params_derivative(nudge_equi[k,:], network_params))
+        
+        mean_func = lambda x: jnp.divide(x, N_data)
+        mean_dEdParams_free = jax.tree_util.tree_map(mean_func, dEdParams_free)
+        mean_dEdParams_nudge = jax.tree_util.tree_map(mean_func, dEdParams_nudge)
+        
+        gradient = jax.tree_util.tree_map(jnp.subtract, mean_dEdParams_nudge, mean_dEdParams_free)
+        
+        cost = jax.vmap(nn.distance_function, (0, 0, None))(free_equi, target, network_params)
+        del free_equi, nudge_equi
+        
+        return jnp.mean(cost), jax.tree_util.tree_map(self.devided_by_beta, gradient)
+    
+class Tangent_Reg_EP_grad(Tangent_EP_grad):
+    def get_params_gradient(self, y0, target, nn, network_params):
+        if not hasattr(nn, 'reg'):
+            return super().get_params_gradient(y0, target, nn, network_params)
+        else:
+            cost, gradient = super().get_params_gradient(y0, target, nn, network_params)
+            g_reg = jax.grad(nn.regularizer, 0)(network_params)
+            return cost, jax.tree_util.tree_map(jnp.add, gradient, g_reg)
